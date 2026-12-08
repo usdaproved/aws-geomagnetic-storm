@@ -1,0 +1,15 @@
+# Build outputs & cached static dependencies
+build/
+local/
+
+# CDK / Bun / Node
+infra/node_modules/
+infra/cdk.out/
+infra/.cdk.staging/
+*.tsbuildinfo
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+*:Zone.Identifier
