@@ -1,10 +1,10 @@
 ////////////////////////////////
 //~ Build Options
 
-#define BUILD_TITLE "AWS Geomagnetic Storm Lambda"
+#define BUILD_TITLE "AWS Geomagnetic Storm SQLite Lambda"
 #define BUILD_CONSOLE_INTERFACE 1
 #define BUILD_VERSION_MAJOR 0
-#define BUILD_VERSION_MINOR 1
+#define BUILD_VERSION_MINOR 2
 #define BUILD_VERSION_PATCH 0
 
 ////////////////////////////////
@@ -12,22 +12,19 @@
 
 //- [h]
 #include "base/base_inc.h"
+#include "mdesk/mdesk_inc.h"
 #include "http/http_inc.h"
 #include "lambda/lambda_inc.h"
+#include "aws/aws_inc.h"
+#include "db/db_inc.h"
 
 //- [c]
 #include "base/base_inc.c"
+#include "mdesk/mdesk_inc.c"
 #include "http/http_inc.c"
 #include "lambda/lambda_inc.c"
-
-////////////////////////////////
-//~ Application Context
-
-typedef struct App_Context App_Context;
-struct App_Context
-{
-  String8 bucket_name;
-};
+#include "aws/aws_inc.c"
+#include "db/db_inc.c"
 
 ////////////////////////////////
 //~ Lambda Handler
@@ -35,38 +32,12 @@ struct App_Context
 internal Lambda_Result
 app_handle_event(Arena *arena, Lambda_Event *event, void *user_data)
 {
-  App_Context *ctx = (App_Context *)user_data;
+  DB_Context *db_ctx = (DB_Context *)user_data;
 
   fprintf(stderr, "[app] handling invocation request_id=%.*s payload_bytes=%llu\n",
           str8_varg(event->request_id), (unsigned long long)event->payload.size);
 
-  String8 preview = event->payload;
-  if(preview.size > 256)
-  {
-    preview = str8_prefix(preview, 256);
-  }
-
-  String8 esc_req_id  = lambda_json_escape(arena, event->request_id);
-  String8 esc_bucket  = lambda_json_escape(arena, ctx->bucket_name);
-  String8 esc_preview = lambda_json_escape(arena, preview);
-
-  String8 response_json = push_str8f(
-    arena,
-    "{"
-    "\"message\":\"Hello from C on AWS Lambda!\","
-    "\"version\":\"%s\","
-    "\"request_id\":\"%.*s\","
-    "\"bucket_name\":\"%.*s\","
-    "\"event_bytes\":%llu,"
-    "\"event_preview\":\"%.*s\""
-    "}",
-    BUILD_VERSION_STRING_LITERAL,
-    str8_varg(esc_req_id),
-    str8_varg(esc_bucket),
-    (unsigned long long)event->payload.size,
-    str8_varg(esc_preview));
-
-  return lambda_ok(response_json);
+  return db_handle_lambda_event(arena, db_ctx, event);
 }
 
 ////////////////////////////////
@@ -77,20 +48,53 @@ entry_point(CmdLine *cmdline)
 {
   if(cmd_line_has_flag(cmdline, str8_lit("version")))
   {
-    fprintf(stdout, "%s\n", BUILD_TITLE_STRING_LITERAL);
+    fprintf(stdout, "%s (SQLite %s)\n", BUILD_TITLE_STRING_LITERAL, sqlite3_libversion());
     return;
   }
 
-  const char *bucket_env = getenv("BUCKET_NAME");
-  App_Context ctx = {0};
-  ctx.bucket_name = (bucket_env != 0 && bucket_env[0] != 0)
-    ? str8_cstring((char *)bucket_env)
-    : str8_lit("(unset)");
+  setvbuf(stderr, 0, _IONBF, 0);
+  setvbuf(stdout, 0, _IONBF, 0);
 
-  int exit_code = lambda_run(app_handle_event, &ctx);
+  Arena *app_arena = arena_alloc();
+  DB_Context db_ctx = {0};
+  db_ctx.s3 = aws_s3_config_from_env(app_arena);
+
+  const char *db_key_env = getenv("DB_KEY");
+  db_ctx.db_key = (db_key_env != 0 && db_key_env[0] != 0)
+    ? push_str8_copy(app_arena, str8_cstring(db_key_env))
+    : str8_lit("db.sqlite");
+
+  fprintf(stderr, "[app] cold start (version=%s, sqlite=%s, bucket=%.*s, key=%.*s)\n",
+          BUILD_VERSION_STRING_LITERAL, sqlite3_libversion(),
+          str8_varg(db_ctx.s3.bucket), str8_varg(db_ctx.db_key));
+
+  // Load initial database from S3 during Lambda Init phase
+  Temp init_scratch = scratch_begin(0, 0);
+  String8 init_err = str8_zero();
+  if(!db_init_from_s3(init_scratch.arena, &db_ctx, &init_err))
+  {
+    fprintf(stderr, "[app] fatal init error: %.*s\n", str8_varg(init_err));
+    const char *api_env = getenv("AWS_LAMBDA_RUNTIME_API");
+    if(api_env != 0 && api_env[0] != 0)
+    {
+      lambda_post_init_error(str8_cstring(api_env), str8_lit("Runtime.InitError"), init_err);
+    }
+    scratch_end(init_scratch);
+    db_shutdown(&db_ctx);
+    http_shutdown();
+    arena_release(app_arena);
+    abort_self(1);
+    return;
+  }
+  scratch_end(init_scratch);
+
+  int exit_code = lambda_run(app_handle_event, &db_ctx);
+  db_shutdown(&db_ctx);
+  http_shutdown();
+  arena_release(app_arena);
+
   if(exit_code != 0)
   {
-    http_shutdown();
     abort_self((U64)exit_code);
   }
 }

@@ -81,12 +81,23 @@ else
   fi
 fi
 
+# --- Build Static SQLite Object (vendored amalgamation, cached) --------------
+sqlite_dir="$PWD/src/third_party/sqlite"
+sqlite_obj_name="sqlite3_$( [[ "${musl:-0}" == "1" ]] && echo musl || echo glibc ).o"
+sqlite_flags="-I${sqlite_dir}"
+sqlite_obj="$sqlite_obj_name"
+if [[ ! -f "build/${sqlite_obj_name}" ]]; then
+  echo "[compiling ${sqlite_obj_name}]"
+  $compiler -O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DQS=0 \
+    -I"$sqlite_dir" -c "$sqlite_dir/sqlite3.c" -o "build/${sqlite_obj_name}"
+fi
+
 # --- Build Everything (@build_targets) ---------------------------------------
 didbuild=0
 cd build
 if [[ "${bootstrap:-0}" == "1" ]]; then
   didbuild=1
-  $compile $tls_flags ../src/app/main.c $tls_lib $cc_link -o lambda/bootstrap
+  $compile $tls_flags $sqlite_flags ../src/app/main.c $sqlite_obj $tls_lib $cc_link -o lambda/bootstrap
   if [[ "${release:-0}" == "1" && "${musl:-0}" == "1" ]] && command -v strip >/dev/null 2>&1; then
     strip lambda/bootstrap
   fi

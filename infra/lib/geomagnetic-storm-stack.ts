@@ -15,6 +15,7 @@ export class GeomagneticStormStack extends cdk.Stack {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
+      versioned: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
@@ -26,10 +27,12 @@ export class GeomagneticStormStack extends cdk.Stack {
       architecture: lambda.Architecture.X86_64,
       handler: 'bootstrap',
       code: lambda.Code.fromAsset(lambdaAssetDir),
-      memorySize: 128,
+      memorySize: 2048,
       timeout: cdk.Duration.seconds(30),
+      reservedConcurrentExecutions: 1,
       environment: {
         BUCKET_NAME: this.bucket.bucketName,
+        DB_KEY: 'db.sqlite',
       },
     });
 
