@@ -347,7 +347,178 @@ db_stmt_prepare_cached(Arena *arena, DB_Context *ctx, String8 sql, String8 *err_
 }
 
 ////////////////////////////////
-//~ DB Lifecycle & S3 Load/Save
+//~ Local File Helpers & Config
+
+internal B32
+db_write_file_flags(const char *path, const U8 *data, U64 size, int open_flags)
+{
+  int fd = open(path, open_flags, 0600);
+  if(fd < 0) { return 0; }
+  U64 written = 0;
+  while(written < size)
+  {
+    ssize_t n = write(fd, data + written, (size_t)(size - written));
+    if(n < 0)
+    {
+      if(errno == EINTR) { continue; }
+      close(fd);
+      return 0;
+    }
+    if(n == 0)
+    {
+      close(fd);
+      return 0;
+    }
+    written += (U64)n;
+  }
+  close(fd);
+  return 1;
+}
+
+internal B32
+db_write_file_all(const char *path, const U8 *data, U64 size)
+{
+  return db_write_file_flags(path, data, size, O_WRONLY | O_CREAT | O_TRUNC);
+}
+
+internal B32
+db_append_file_all(const char *path, const U8 *data, U64 size)
+{
+  return db_write_file_flags(path, data, size, O_WRONLY | O_CREAT | O_APPEND);
+}
+
+internal B32
+db_read_file_range(Arena *arena, const char *path, U64 offset, U64 length, String8 *out)
+{
+  int fd = open(path, O_RDONLY);
+  if(fd < 0) { return 0; }
+
+  U8 *buf = push_array_no_zero(arena, U8, length + 1);
+  U64 got = 0;
+  while(got < length)
+  {
+    ssize_t n = pread(fd, buf + got, (size_t)(length - got), (off_t)(offset + got));
+    if(n < 0)
+    {
+      if(errno == EINTR) { continue; }
+      close(fd);
+      return 0;
+    }
+    if(n == 0)
+    {
+      close(fd);
+      return 0;
+    }
+    got += (U64)n;
+  }
+  close(fd);
+  buf[length] = 0;
+  *out = str8(buf, length);
+  return 1;
+}
+
+internal B32
+db_read_file_all(Arena *arena, const char *path, String8 *out)
+{
+  struct stat st;
+  if(stat(path, &st) != 0 || st.st_size < 0) { return 0; }
+  U64 size = (U64)st.st_size;
+  if(size == 0)
+  {
+    *out = str8_zero();
+    return 1;
+  }
+  return db_read_file_range(arena, path, 0, size, out);
+}
+
+internal void
+db_unlink_local_files(DB_Context *ctx)
+{
+  if(ctx->local_wal_path[0] != 0) { unlink(ctx->local_wal_path); }
+  if(ctx->local_shm_path[0] != 0) { unlink(ctx->local_shm_path); }
+  if(ctx->local_db_path[0]  != 0) { unlink(ctx->local_db_path);  }
+}
+
+internal U64
+db_env_u64(const char *name, U64 default_val)
+{
+  const char *val = getenv(name);
+  if(val == 0 || val[0] == 0) { return default_val; }
+  char *endptr = 0;
+  errno = 0;
+  unsigned long long parsed = strtoull(val, &endptr, 10);
+  if(errno == ERANGE || endptr == val || *endptr != 0)
+  {
+    return default_val;
+  }
+  return (U64)parsed;
+}
+
+internal void
+db_config_from_env(Arena *arena, DB_Context *ctx)
+{
+  ctx->s3 = aws_s3_config_from_env(arena);
+
+  const char *db_key_env = getenv("DB_KEY");
+  ctx->db_key = (db_key_env != 0 && db_key_env[0] != 0)
+    ? push_str8_copy(arena, str8_cstring(db_key_env))
+    : str8_lit("db.sqlite");
+
+  const char *wal_prefix_env = getenv("WAL_PREFIX");
+  String8 wp = (wal_prefix_env != 0 && wal_prefix_env[0] != 0)
+    ? push_str8_copy(arena, str8_cstring(wal_prefix_env))
+    : str8_lit("wal");
+  while(wp.size > 0 && wp.str[0] == '/') { wp = str8_skip(wp, 1); }
+  while(wp.size > 0 && wp.str[wp.size - 1] == '/') { wp = str8_chop(wp, 1); }
+  ctx->wal_prefix = (wp.size > 0) ? wp : str8_lit("wal");
+
+  ctx->compact_max_wal_segments = db_env_u64("COMPACT_MAX_WAL_SEGMENTS", 32);
+  ctx->compact_max_wal_bytes    = db_env_u64("COMPACT_MAX_WAL_BYTES", 4 * 1024 * 1024);
+  ctx->compact_max_age_seconds  = db_env_u64("COMPACT_MAX_AGE_SECONDS", 86400);
+
+  const char *local_path_env = getenv("DB_LOCAL_PATH");
+  if(local_path_env != 0 && local_path_env[0] != 0)
+  {
+    snprintf(ctx->local_db_path, sizeof(ctx->local_db_path), "%s", local_path_env);
+  }
+  else
+  {
+    snprintf(ctx->local_db_path, sizeof(ctx->local_db_path), "/tmp/geomagnetic_storm_%d.sqlite", (int)getpid());
+  }
+  snprintf(ctx->local_wal_path, sizeof(ctx->local_wal_path), "%s-wal", ctx->local_db_path);
+  snprintf(ctx->local_shm_path, sizeof(ctx->local_shm_path), "%s-shm", ctx->local_db_path);
+}
+
+////////////////////////////////
+//~ DB Lifecycle, WAL Deltas & Compaction
+
+internal int
+db_wal_commit_hook(void *user_data, sqlite3 *db, const char *db_name, int n_pages)
+{
+  (void)db;
+  (void)db_name;
+  DB_Context *ctx = (DB_Context *)user_data;
+  ctx->wal_hook_called = 1;
+  ctx->committed_wal_frames = (n_pages > 0) ? (U64)n_pages : 0;
+  return SQLITE_OK;
+}
+
+internal U64
+db_query_u64_pragma(sqlite3 *db, const char *pragma_sql, U64 default_val)
+{
+  sqlite3_stmt *stmt = 0;
+  U64 result = default_val;
+  if(sqlite3_prepare_v2(db, pragma_sql, -1, &stmt, 0) == SQLITE_OK && stmt != 0)
+  {
+    if(sqlite3_step(stmt) == SQLITE_ROW)
+    {
+      sqlite3_int64 v = sqlite3_column_int64(stmt, 0);
+      if(v > 0) { result = (U64)v; }
+    }
+    sqlite3_finalize(stmt);
+  }
+  return result;
+}
 
 internal void
 db_set_etag(DB_Context *ctx, String8 etag)
@@ -376,11 +547,67 @@ db_close_local(DB_Context *ctx)
     sqlite3_close_v2(ctx->handle);
     ctx->handle = 0;
   }
+  db_unlink_local_files(ctx);
   ctx->loaded = 0;
   ctx->has_remote_object = 0;
   ctx->etag_size = 0;
   ctx->etag_buf[0] = 0;
-  ctx->has_synced_sha256 = 0;
+  ctx->generation = 0;
+  ctx->last_compacted_unix = 0;
+  ctx->page_size = 0;
+  ctx->wal_seq = 0;
+  ctx->synced_wal_frames = 0;
+  ctx->synced_wal_bytes = 0;
+  ctx->wal_hook_called = 0;
+  ctx->committed_wal_frames = 0;
+}
+
+internal B32
+db_parse_wal_seq_from_key(String8 key, U64 *seq_out)
+{
+  if(key.size < 4 || !str8_match(str8_postfix(key, 4), str8_lit(".wal"), 0))
+  {
+    return 0;
+  }
+  String8 stem = str8_chop(key, 4);
+  U64 last_slash = 0;
+  B32 has_slash = 0;
+  for(U64 i = 0; i < stem.size; i += 1)
+  {
+    if(stem.str[i] == '/')
+    {
+      last_slash = i;
+      has_slash = 1;
+    }
+  }
+  String8 num_part = has_slash ? str8_skip(stem, last_slash + 1) : stem;
+  if(num_part.size == 0) { return 0; }
+  for(U64 i = 0; i < num_part.size; i += 1)
+  {
+    if(num_part.str[i] < '0' || num_part.str[i] > '9') { return 0; }
+  }
+  *seq_out = u64_from_str8(num_part, 10);
+  return 1;
+}
+
+internal B32
+db_parse_wal_gen_from_key(String8 wal_prefix, String8 key, U64 *gen_out)
+{
+  if(key.size <= wal_prefix.size + 1) { return 0; }
+  if(!MemoryMatch(key.str, wal_prefix.str, wal_prefix.size) || key.str[wal_prefix.size] != '/')
+  {
+    return 0;
+  }
+  String8 after_prefix = str8_skip(key, wal_prefix.size + 1);
+  U64 slash = str8_find_needle(after_prefix, 0, str8_lit("/"), 0);
+  if(slash == 0 || slash >= after_prefix.size) { return 0; }
+  String8 gen_str = str8_prefix(after_prefix, slash);
+  for(U64 i = 0; i < gen_str.size; i += 1)
+  {
+    if(gen_str.str[i] < '0' || gen_str.str[i] > '9') { return 0; }
+  }
+  *gen_out = u64_from_str8(gen_str, 10);
+  return 1;
 }
 
 internal B32
@@ -397,63 +624,375 @@ db_init_from_s3(Arena *arena, DB_Context *ctx, String8 *err_out)
     return 0;
   }
 
-  sqlite3 *db = 0;
-  int rc = sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
-  if(rc != SQLITE_OK || db == 0)
-  {
-    *err_out = push_str8f(arena, "sqlite3_open_v2 failed: %s", db ? sqlite3_errmsg(db) : "OOM");
-    if(db != 0) { sqlite3_close_v2(db); }
-    scratch_end(scratch);
-    return 0;
-  }
+  U64 loaded_gen = 0;
+  U64 loaded_compacted_at = 0;
+  U64 loaded_wal_seq = 0;
+  U64 loaded_wal_count = 0;
+  U64 total_wal_bytes = 0;
 
   if(get.found && get.body.size > 0)
   {
-    unsigned char *mem = (unsigned char *)sqlite3_malloc64(get.body.size);
-    if(mem == 0)
+    if(!db_write_file_all(ctx->local_db_path, get.body.str, get.body.size))
     {
-      sqlite3_close_v2(db);
-      *err_out = str8_lit("Out of memory allocating SQLite database buffer");
-      scratch_end(scratch);
-      return 0;
-    }
-    MemoryCopy(mem, get.body.str, get.body.size);
-
-    rc = sqlite3_deserialize(db, "main", mem, (sqlite3_int64)get.body.size, (sqlite3_int64)get.body.size,
-                             SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE);
-    if(rc != SQLITE_OK)
-    {
-      *err_out = push_str8f(arena, "sqlite3_deserialize failed: %s", sqlite3_errmsg(db));
-      sqlite3_close_v2(db);
+      *err_out = push_str8f(arena, "Failed to write base database to %s (errno=%d)", ctx->local_db_path, errno);
       scratch_end(scratch);
       return 0;
     }
 
     db_set_etag(ctx, get.etag);
     ctx->has_remote_object = 1;
-    aws_sha256_bytes(get.body.str, get.body.size, ctx->last_synced_sha256);
-    ctx->has_synced_sha256 = 1;
 
-    fprintf(stderr, "[db] loaded s3://%.*s/%.*s (%llu bytes, etag=%.*s)\n",
+    if(get.meta_generation.size > 0)
+    {
+      loaded_gen = u64_from_str8(get.meta_generation, 10);
+    }
+    if(get.meta_compacted_at.size > 0)
+    {
+      loaded_compacted_at = u64_from_str8(get.meta_compacted_at, 10);
+    }
+
+    // Download and concatenate all WAL delta segments for this generation
+    if(loaded_gen > 0)
+    {
+      String8 gen_prefix = push_str8f(scratch.arena, "%.*s/%08llu/",
+                                      str8_varg(ctx->wal_prefix),
+                                      (unsigned long long)loaded_gen);
+      AWS_S3_ListResult list = aws_s3_list_objects_v2(scratch.arena, &ctx->s3, gen_prefix);
+      if(!list.ok)
+      {
+        db_unlink_local_files(ctx);
+        *err_out = push_str8_copy(arena, list.error);
+        scratch_end(scratch);
+        return 0;
+      }
+
+      for(U64 i = 0; i < list.key_count; i += 1)
+      {
+        String8 wal_key = list.keys[i];
+        U64 parsed_seq = 0;
+        if(!db_parse_wal_seq_from_key(wal_key, &parsed_seq))
+        {
+          continue;
+        }
+
+        Temp wal_scratch = scratch_begin(&scratch.arena, 1);
+        AWS_S3_GetResult wal_get = aws_s3_get_object(wal_scratch.arena, &ctx->s3, wal_key);
+        if(!wal_get.ok || !wal_get.found)
+        {
+          *err_out = wal_get.error.size > 0
+            ? push_str8_copy(arena, wal_get.error)
+            : push_str8f(arena, "WAL segment disappeared during cold start: %.*s", str8_varg(wal_key));
+          scratch_end(wal_scratch);
+          db_unlink_local_files(ctx);
+          scratch_end(scratch);
+          return 0;
+        }
+        if(wal_get.body.size > 0)
+        {
+          if(!db_append_file_all(ctx->local_wal_path, wal_get.body.str, wal_get.body.size))
+          {
+            *err_out = push_str8f(arena, "Failed to append WAL segment %.*s to %s (errno=%d)",
+                                  str8_varg(wal_key), ctx->local_wal_path, errno);
+            scratch_end(wal_scratch);
+            db_unlink_local_files(ctx);
+            scratch_end(scratch);
+            return 0;
+          }
+          total_wal_bytes += wal_get.body.size;
+        }
+        loaded_wal_count += 1;
+        if(parsed_seq > loaded_wal_seq)
+        {
+          loaded_wal_seq = parsed_seq;
+        }
+        scratch_end(wal_scratch);
+      }
+    }
+
+    fprintf(stderr, "[db] loaded s3://%.*s/%.*s (%llu bytes, etag=%.*s, gen=%llu, wal_segs=%llu, wal_bytes=%llu)\n",
             str8_varg(ctx->s3.bucket), str8_varg(ctx->db_key),
-            (unsigned long long)get.body.size, str8_varg(get.etag));
+            (unsigned long long)get.body.size, str8_varg(get.etag),
+            (unsigned long long)loaded_gen,
+            (unsigned long long)loaded_wal_count,
+            (unsigned long long)total_wal_bytes);
   }
   else
   {
-    // Object did not exist (404) or was 0 bytes: start with an empty in-memory database
     ctx->has_remote_object = get.found ? 1 : 0;
     if(get.found) { db_set_etag(ctx, get.etag); }
-    ctx->has_synced_sha256 = 0;
-
-    fprintf(stderr, "[db] initialized empty in-memory database (s3://%.*s/%.*s not found)\n",
+    fprintf(stderr, "[db] initialized empty local WAL database (s3://%.*s/%.*s not found)\n",
             str8_varg(ctx->s3.bucket), str8_varg(ctx->db_key));
   }
 
-  // Enable foreign keys by default
-  sqlite3_exec(db, "PRAGMA foreign_keys = ON;", 0, 0, 0);
+  sqlite3 *db = 0;
+  int rc = sqlite3_open_v2(ctx->local_db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 0);
+  if(rc != SQLITE_OK || db == 0)
+  {
+    *err_out = push_str8f(arena, "sqlite3_open_v2 failed: %s", db ? sqlite3_errmsg(db) : "OOM");
+    if(db != 0) { sqlite3_close_v2(db); }
+    db_unlink_local_files(ctx);
+    scratch_end(scratch);
+    return 0;
+  }
 
-  ctx->handle = db;
-  ctx->loaded = 1;
+  // Configure WAL mode with manual compaction checkpointing
+  char *pragma_err = 0;
+  rc = sqlite3_exec(
+    db,
+    "PRAGMA wal_autocheckpoint = 0;"
+    "PRAGMA synchronous = OFF;"
+    "PRAGMA foreign_keys = ON;"
+    "PRAGMA journal_mode = WAL;"
+    "PRAGMA schema_version;",
+    0, 0, &pragma_err);
+  if(rc != SQLITE_OK)
+  {
+    *err_out = push_str8f(arena, "SQLite WAL init failed: %s", pragma_err ? pragma_err : sqlite3_errmsg(db));
+    if(pragma_err) { sqlite3_free(pragma_err); }
+    sqlite3_close_v2(db);
+    db_unlink_local_files(ctx);
+    scratch_end(scratch);
+    return 0;
+  }
+
+  U64 page_size = db_query_u64_pragma(db, "PRAGMA page_size;", 4096);
+  U64 frame_size = 24 + page_size;
+  U64 synced_frames = 0;
+  if(total_wal_bytes > 0)
+  {
+    if(total_wal_bytes < 32 || ((total_wal_bytes - 32) % frame_size) != 0)
+    {
+      *err_out = push_str8f(arena, "Corrupt WAL byte length %llu for page_size=%llu",
+                            (unsigned long long)total_wal_bytes, (unsigned long long)page_size);
+      sqlite3_close_v2(db);
+      db_unlink_local_files(ctx);
+      scratch_end(scratch);
+      return 0;
+    }
+    synced_frames = (total_wal_bytes - 32) / frame_size;
+  }
+
+  sqlite3_wal_hook(db, db_wal_commit_hook, ctx);
+
+  ctx->handle               = db;
+  ctx->loaded               = 1;
+  ctx->generation           = loaded_gen;
+  ctx->last_compacted_unix  = loaded_compacted_at;
+  ctx->page_size            = page_size;
+  ctx->wal_seq              = loaded_wal_seq;
+  ctx->synced_wal_frames    = synced_frames;
+  ctx->committed_wal_frames = synced_frames;
+  ctx->synced_wal_bytes     = total_wal_bytes;
+  ctx->wal_hook_called      = 0;
+
+  scratch_end(scratch);
+  return 1;
+}
+
+internal void
+db_sweep_old_wal_objects(Arena *arena, DB_Context *ctx, U64 current_gen)
+{
+  if(current_gen <= 1) { return; }
+  Temp scratch = scratch_begin(&arena, 1);
+
+  String8 all_wal_prefix = push_str8f(scratch.arena, "%.*s/", str8_varg(ctx->wal_prefix));
+  AWS_S3_ListResult list = aws_s3_list_objects_v2(scratch.arena, &ctx->s3, all_wal_prefix);
+  if(!list.ok)
+  {
+    fprintf(stderr, "[db] warning: failed to list old WAL objects for cleanup: %.*s\n", str8_varg(list.error));
+    scratch_end(scratch);
+    return;
+  }
+
+  if(list.key_count > 0)
+  {
+    String8 *to_delete = push_array(scratch.arena, String8, list.key_count);
+    U64 del_count = 0;
+    for(U64 i = 0; i < list.key_count; i += 1)
+    {
+      U64 key_gen = 0;
+      if(db_parse_wal_gen_from_key(ctx->wal_prefix, list.keys[i], &key_gen) && key_gen < current_gen)
+      {
+        to_delete[del_count++] = list.keys[i];
+      }
+    }
+    if(del_count > 0)
+    {
+      AWS_S3_DeleteResult del = aws_s3_delete_objects(scratch.arena, &ctx->s3, to_delete, del_count);
+      if(!del.ok)
+      {
+        fprintf(stderr, "[db] warning: failed to delete %llu old WAL object(s): %.*s\n",
+                (unsigned long long)del_count, str8_varg(del.error));
+      }
+      else
+      {
+        fprintf(stderr, "[db] swept %llu old WAL object(s) (< gen %llu)\n",
+                (unsigned long long)del.deleted_count, (unsigned long long)current_gen);
+      }
+    }
+  }
+
+  scratch_end(scratch);
+}
+
+internal B32
+db_compact_and_upload(Arena *arena, DB_Context *ctx, String8 *err_type_out, String8 *err_msg_out)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+  db_stmt_cache_reset_all(ctx);
+
+  int pn_log = 0;
+  int pn_ckpt = 0;
+  int rc = sqlite3_wal_checkpoint_v2(ctx->handle, "main", SQLITE_CHECKPOINT_TRUNCATE, &pn_log, &pn_ckpt);
+  if(rc != SQLITE_OK || (pn_log > 0 && pn_ckpt < pn_log))
+  {
+    fprintf(stderr, "[db] sqlite3_wal_checkpoint_v2 failed (rc=%d, log=%d, ckpt=%d); reloading from S3\n",
+            rc, pn_log, pn_ckpt);
+    String8 reload_err = str8_zero();
+    db_init_from_s3(scratch.arena, ctx, &reload_err);
+    *err_type_out = str8_lit("CompactionError");
+    *err_msg_out = push_str8f(arena, "Failed to checkpoint WAL (rc=%d, log=%d, ckpt=%d)", rc, pn_log, pn_ckpt);
+    scratch_end(scratch);
+    return 0;
+  }
+
+  String8 base_bytes = str8_zero();
+  if(!db_read_file_all(scratch.arena, ctx->local_db_path, &base_bytes) || base_bytes.size == 0)
+  {
+    String8 reload_err = str8_zero();
+    db_init_from_s3(scratch.arena, ctx, &reload_err);
+    *err_type_out = str8_lit("CompactionError");
+    *err_msg_out = str8_lit("Failed to read compacted SQLite database file from /tmp");
+    scratch_end(scratch);
+    return 0;
+  }
+
+  U64 new_gen = ctx->generation + 1;
+  U64 now_unix = (U64)time(0);
+  String8 gen_str = push_str8f(scratch.arena, "%llu", (unsigned long long)new_gen);
+  String8 ts_str  = push_str8f(scratch.arena, "%llu", (unsigned long long)now_unix);
+
+  AWS_S3_MetaHeader meta[2] = {
+    { str8_lit("x-amz-meta-generation"),   gen_str },
+    { str8_lit("x-amz-meta-compacted-at"), ts_str  },
+  };
+
+  AWS_S3_PutCondition cond = ctx->has_remote_object
+    ? AWS_S3_PutCondition_IfMatch
+    : AWS_S3_PutCondition_IfNoneMatchAny;
+  String8 expected_etag = db_get_etag(ctx);
+
+  AWS_S3_PutResult put = aws_s3_put_object(
+    scratch.arena,
+    &ctx->s3,
+    ctx->db_key,
+    base_bytes,
+    str8_zero(),
+    str8_lit("application/x-sqlite3"),
+    cond,
+    expected_etag,
+    meta,
+    ArrayCount(meta));
+
+  if(!put.ok)
+  {
+    fprintf(stderr, "[db] S3 compaction PutObject failed (%.*s); reloading from S3\n",
+            str8_varg(put.error));
+    String8 reload_err = str8_zero();
+    if(!db_init_from_s3(scratch.arena, ctx, &reload_err))
+    {
+      fprintf(stderr, "[db] reload after compaction failure also failed: %.*s\n", str8_varg(reload_err));
+    }
+    *err_type_out = put.precondition_failed ? str8_lit("ConflictError") : str8_lit("S3WriteError");
+    *err_msg_out  = push_str8_copy(arena, put.error);
+    scratch_end(scratch);
+    return 0;
+  }
+
+  db_set_etag(ctx, put.etag);
+  ctx->has_remote_object    = 1;
+  ctx->generation           = new_gen;
+  ctx->last_compacted_unix  = now_unix;
+  ctx->wal_seq              = 0;
+  ctx->synced_wal_frames    = 0;
+  ctx->committed_wal_frames = 0;
+  ctx->synced_wal_bytes     = 0;
+
+  fprintf(stderr, "[db] compacted s3://%.*s/%.*s (%llu bytes, gen=%llu, etag=%.*s)\n",
+          str8_varg(ctx->s3.bucket), str8_varg(ctx->db_key),
+          (unsigned long long)base_bytes.size, (unsigned long long)new_gen, str8_varg(put.etag));
+
+  db_sweep_old_wal_objects(scratch.arena, ctx, new_gen);
+
+  scratch_end(scratch);
+  return 1;
+}
+
+internal B32
+db_upload_wal_delta(Arena *arena, DB_Context *ctx, String8 *err_type_out, String8 *err_msg_out)
+{
+  Temp scratch = scratch_begin(&arena, 1);
+
+  U64 frame_size = 24 + ctx->page_size;
+  U64 start_off  = (ctx->synced_wal_frames == 0) ? 0 : (32 + ctx->synced_wal_frames * frame_size);
+  U64 end_off    = 32 + ctx->committed_wal_frames * frame_size;
+  U64 slice_len  = (end_off > start_off) ? (end_off - start_off) : 0;
+
+  String8 wal_slice = str8_zero();
+  if(slice_len == 0 || !db_read_file_range(scratch.arena, ctx->local_wal_path, start_off, slice_len, &wal_slice))
+  {
+    fprintf(stderr, "[db] failed to read WAL delta [%llu..%llu) from %s; reloading from S3\n",
+            (unsigned long long)start_off, (unsigned long long)end_off, ctx->local_wal_path);
+    String8 reload_err = str8_zero();
+    db_init_from_s3(scratch.arena, ctx, &reload_err);
+    *err_type_out = str8_lit("DatabaseSerializeError");
+    *err_msg_out  = str8_lit("Failed to read committed WAL frames from /tmp");
+    scratch_end(scratch);
+    return 0;
+  }
+
+  U64 next_seq = ctx->wal_seq + 1;
+  String8 wal_key = push_str8f(scratch.arena, "%.*s/%08llu/%08llu.wal",
+                               str8_varg(ctx->wal_prefix),
+                               (unsigned long long)ctx->generation,
+                               (unsigned long long)next_seq);
+
+  AWS_S3_PutResult put = aws_s3_put_object(
+    scratch.arena,
+    &ctx->s3,
+    wal_key,
+    wal_slice,
+    str8_zero(),
+    str8_lit("application/octet-stream"),
+    AWS_S3_PutCondition_IfNoneMatchAny,
+    str8_zero(),
+    0, 0);
+
+  if(!put.ok)
+  {
+    fprintf(stderr, "[db] S3 WAL PutObject failed (%.*s); reloading from S3\n",
+            str8_varg(put.error));
+    String8 reload_err = str8_zero();
+    if(!db_init_from_s3(scratch.arena, ctx, &reload_err))
+    {
+      fprintf(stderr, "[db] reload after WAL write failure also failed: %.*s\n", str8_varg(reload_err));
+    }
+    *err_type_out = put.precondition_failed ? str8_lit("ConflictError") : str8_lit("S3WriteError");
+    *err_msg_out  = push_str8_copy(arena, put.error);
+    scratch_end(scratch);
+    return 0;
+  }
+
+  ctx->wal_seq           = next_seq;
+  ctx->synced_wal_frames = ctx->committed_wal_frames;
+  ctx->synced_wal_bytes  = end_off;
+
+  fprintf(stderr, "[db] uploaded WAL delta s3://%.*s/%.*s (%llu bytes, frames=%llu, seq=%llu)\n",
+          str8_varg(ctx->s3.bucket), str8_varg(wal_key),
+          (unsigned long long)wal_slice.size,
+          (unsigned long long)ctx->synced_wal_frames,
+          (unsigned long long)next_seq);
+
   scratch_end(scratch);
   return 1;
 }
@@ -860,6 +1399,8 @@ db_handle_lambda_event(Arena *arena, DB_Context *ctx, Lambda_Event *event)
   }
 
   // 4. Execute statements (wrap multi-statement batches in BEGIN IMMEDIATE ... COMMIT)
+  ctx->wal_hook_called = 0;
+
   B32 use_tx = (stmt_count > 1);
   if(use_tx)
   {
@@ -931,79 +1472,45 @@ db_handle_lambda_event(Arena *arena, DB_Context *ctx, Lambda_Event *event)
                       str8_lit("Open transaction left uncommitted at end of invocation; use 'statements' array for multi-statement transactions"));
   }
 
-  // 5. If any modifying statement ran, serialize and upload to S3 if DB bytes changed
+  // 5. Persist committed WAL changes (either as a small WAL delta or full compaction)
   B32 db_modified = 0;
-  if(any_non_readonly)
+  B32 compacted   = 0;
+  if(any_non_readonly && ctx->wal_hook_called)
   {
-    db_stmt_cache_reset_all(ctx);
+    U64 frame_size = 24 + ctx->page_size;
+    B32 wal_reset = (ctx->committed_wal_frames <= ctx->synced_wal_frames);
+    U64 projected_segments = ctx->wal_seq + 1;
+    U64 projected_wal_bytes = 32 + ctx->committed_wal_frames * frame_size;
+    U64 now_unix = (U64)time(0);
+    U64 age_sec = (ctx->last_compacted_unix > 0 && now_unix > ctx->last_compacted_unix)
+      ? (now_unix - ctx->last_compacted_unix)
+      : 0;
 
-    sqlite3_int64 ser_size = 0;
-    unsigned char *ser_bytes = sqlite3_serialize(ctx->handle, "main", &ser_size, 0);
-    if(ser_bytes == 0 && ser_size > 0)
+    B32 should_compact = (!ctx->has_remote_object ||
+                          ctx->generation == 0 ||
+                          wal_reset ||
+                          (ctx->compact_max_wal_segments > 0 && projected_segments > ctx->compact_max_wal_segments) ||
+                          (ctx->compact_max_wal_bytes > 0 && projected_wal_bytes > ctx->compact_max_wal_bytes) ||
+                          (ctx->wal_seq > 0 && ctx->compact_max_age_seconds > 0 && age_sec >= ctx->compact_max_age_seconds));
+
+    String8 err_type = str8_zero();
+    String8 err_msg  = str8_zero();
+    if(should_compact)
     {
-      db_close_local(ctx);
-      return lambda_err(str8_lit("DatabaseSerializeError"), str8_lit("sqlite3_serialize failed"));
-    }
-
-    if(ser_bytes != 0 && ser_size > 0)
-    {
-      U8 cur_sha256[SHA256_DIGEST_SIZE];
-      aws_sha256_bytes(ser_bytes, (U64)ser_size, cur_sha256);
-
-      B32 bytes_changed = (!ctx->has_synced_sha256 ||
-                           !MemoryMatch(cur_sha256, ctx->last_synced_sha256, SHA256_DIGEST_SIZE));
-
-      if(bytes_changed)
+      if(!db_compact_and_upload(arena, ctx, &err_type, &err_msg))
       {
-        AWS_S3_PutCondition cond = ctx->has_remote_object
-          ? AWS_S3_PutCondition_IfMatch
-          : AWS_S3_PutCondition_IfNoneMatchAny;
-        String8 expected_etag = db_get_etag(ctx);
-
-        AWS_S3_PutResult put = aws_s3_put_object(
-          arena,
-          &ctx->s3,
-          ctx->db_key,
-          str8(ser_bytes, (U64)ser_size),
-          str8_lit("application/x-sqlite3"),
-          cond,
-          expected_etag);
-
-        sqlite3_free(ser_bytes);
-        ser_bytes = 0;
-
-        if(!put.ok)
-        {
-          // CRITICAL: local in-memory state diverged from S3! Reload authoritative S3 state immediately.
-          fprintf(stderr, "[db] S3 PutObject failed (%.*s); invalidating and reloading from S3\n",
-                  str8_varg(put.error));
-          String8 reload_err = str8_zero();
-          if(!db_init_from_s3(arena, ctx, &reload_err))
-          {
-            fprintf(stderr, "[db] reload after S3 write failure also failed: %.*s\n", str8_varg(reload_err));
-          }
-          String8 err_type = put.precondition_failed ? str8_lit("ConflictError") : str8_lit("S3WriteError");
-          return lambda_err(err_type, put.error);
-        }
-
-        db_set_etag(ctx, put.etag);
-        ctx->has_remote_object = 1;
-        MemoryCopy(ctx->last_synced_sha256, cur_sha256, SHA256_DIGEST_SIZE);
-        ctx->has_synced_sha256 = 1;
-        db_modified = 1;
-
-        fprintf(stderr, "[db] uploaded s3://%.*s/%.*s (%lld bytes, etag=%.*s)\n",
-                str8_varg(ctx->s3.bucket), str8_varg(ctx->db_key),
-                (long long)ser_size, str8_varg(put.etag));
+        return lambda_err(err_type, err_msg);
       }
-      else
-      {
-        sqlite3_free(ser_bytes);
-      }
+      db_modified = 1;
+      compacted   = 1;
     }
-    else if(ser_bytes != 0)
+    else
     {
-      sqlite3_free(ser_bytes);
+      if(!db_upload_wal_delta(arena, ctx, &err_type, &err_msg))
+      {
+        return lambda_err(err_type, err_msg);
+      }
+      db_modified = 1;
     }
   }
 
@@ -1012,13 +1519,22 @@ db_handle_lambda_event(Arena *arena, DB_Context *ctx, Lambda_Event *event)
   if(etag.size > 0)
   {
     String8 esc_etag = lambda_json_escape(arena, etag);
-    str8_list_pushf(arena, &results_json, "],\"db_modified\":%s,\"etag\":\"%.*s\"}",
-                    db_modified ? "true" : "false", str8_varg(esc_etag));
+    str8_list_pushf(arena, &results_json,
+                    "],\"db_modified\":%s,\"etag\":\"%.*s\",\"generation\":%llu,\"wal_seq\":%llu,\"compacted\":%s}",
+                    db_modified ? "true" : "false",
+                    str8_varg(esc_etag),
+                    (unsigned long long)ctx->generation,
+                    (unsigned long long)ctx->wal_seq,
+                    compacted ? "true" : "false");
   }
   else
   {
-    str8_list_pushf(arena, &results_json, "],\"db_modified\":%s,\"etag\":null}",
-                    db_modified ? "true" : "false");
+    str8_list_pushf(arena, &results_json,
+                    "],\"db_modified\":%s,\"etag\":null,\"generation\":%llu,\"wal_seq\":%llu,\"compacted\":%s}",
+                    db_modified ? "true" : "false",
+                    (unsigned long long)ctx->generation,
+                    (unsigned long long)ctx->wal_seq,
+                    compacted ? "true" : "false");
   }
 
   String8 response_json = str8_list_join(arena, &results_json, 0);

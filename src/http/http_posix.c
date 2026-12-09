@@ -72,15 +72,15 @@ http_parse_url(String8 url, HTTP_URL *out)
 ////////////////////////////////
 //~ Connection Abstraction (Plain TCP or mbedTLS over TCP)
 
-typedef struct HTTP_Conn HTTP_Conn;
-struct HTTP_Conn
+internal void
+http_conn_set_timeout(int fd, U64 timeout_ms)
 {
-  int fd;
-  B32 is_https;
-#if !defined(HTTP_NO_TLS)
-  mbedtls_ssl_context ssl;
-#endif
-};
+  struct timeval tv;
+  tv.tv_sec  = (time_t)(timeout_ms / 1000);
+  tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
 
 internal int
 http_tcp_connect(String8 host, String8 port, U64 timeout_ms, Arena *scratch_arena)
@@ -106,15 +106,7 @@ http_tcp_connect(String8 host, String8 port, U64 timeout_ms, Arena *scratch_aren
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-    if(timeout_ms > 0)
-    {
-      struct timeval tv;
-      tv.tv_sec  = (time_t)(timeout_ms / 1000);
-      tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
-      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    }
+    http_conn_set_timeout(fd, timeout_ms);
 
     if(connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
     {
@@ -230,10 +222,14 @@ internal void
 http_conn_close(HTTP_Conn *conn)
 {
 #if !defined(HTTP_NO_TLS)
-  if(conn->is_https)
+  if(conn->is_https && conn->ssl_initialized)
   {
-    mbedtls_ssl_close_notify(&conn->ssl);
+    if(conn->fd >= 0)
+    {
+      mbedtls_ssl_close_notify(&conn->ssl);
+    }
     mbedtls_ssl_free(&conn->ssl);
+    conn->ssl_initialized = 0;
   }
 #endif
   if(conn->fd >= 0)
@@ -241,6 +237,176 @@ http_conn_close(HTTP_Conn *conn)
     close(conn->fd);
     conn->fd = -1;
   }
+}
+
+internal B32
+http_conn_is_stale(HTTP_Conn *conn)
+{
+  if(conn->fd < 0) { return 1; }
+#if !defined(HTTP_NO_TLS)
+  if(conn->is_https && conn->ssl_initialized && mbedtls_ssl_get_bytes_avail(&conn->ssl) > 0)
+  {
+    return 1;
+  }
+#endif
+  struct pollfd pfd = {0};
+  pfd.fd = conn->fd;
+  pfd.events = POLLIN | POLLHUP | POLLERR;
+  int prc = poll(&pfd, 1, 0);
+  if(prc != 0)
+  {
+    // Any readable byte (EOF/FIN/TLS close_notify) or error on an idle socket means it is stale
+    return 1;
+  }
+  return 0;
+}
+
+internal void
+http_pool_discard(HTTP_PooledConn *slot)
+{
+  if(slot != 0 && slot->occupied)
+  {
+    http_conn_close(&slot->conn);
+    MemoryZeroStruct(slot);
+    slot->conn.fd = -1;
+  }
+}
+
+internal void
+http_pool_close_all(void)
+{
+  for(U64 i = 0; i < HTTP_CONN_POOL_CAP; i += 1)
+  {
+    http_pool_discard(&http_posix_state.pool[i]);
+  }
+}
+
+internal HTTP_PooledConn *
+http_pool_acquire(Arena *err_arena,
+                  Arena *scratch_arena,
+                  B32 is_https,
+                  String8 host,
+                  String8 port,
+                  U64 timeout_ms,
+                  B32 *reused_out,
+                  String8 *err_out)
+{
+  *reused_out = 0;
+
+  // 1. Look for a healthy pooled connection matching (is_https, host, port)
+  for(U64 i = 0; i < HTTP_CONN_POOL_CAP; i += 1)
+  {
+    HTTP_PooledConn *slot = &http_posix_state.pool[i];
+    if(slot->occupied && slot->is_https == is_https &&
+       slot->host_len == host.size && slot->port_len == port.size &&
+       MemoryMatch(slot->host, host.str, host.size) &&
+       MemoryMatch(slot->port, port.str, port.size))
+    {
+      if(http_conn_is_stale(&slot->conn))
+      {
+        http_pool_discard(slot);
+        continue;
+      }
+      http_conn_set_timeout(slot->conn.fd, timeout_ms);
+      slot->last_used_tick = ++http_posix_state.pool_tick;
+      *reused_out = 1;
+      return slot;
+    }
+  }
+
+  // 2. Pick a free slot or evict least-recently-used slot
+  U64 target_idx = 0;
+  B32 found_free = 0;
+  U64 oldest_tick = max_U64;
+  for(U64 i = 0; i < HTTP_CONN_POOL_CAP; i += 1)
+  {
+    if(!http_posix_state.pool[i].occupied)
+    {
+      target_idx = i;
+      found_free = 1;
+      break;
+    }
+    if(http_posix_state.pool[i].last_used_tick < oldest_tick)
+    {
+      oldest_tick = http_posix_state.pool[i].last_used_tick;
+      target_idx = i;
+    }
+  }
+
+  HTTP_PooledConn *slot = &http_posix_state.pool[target_idx];
+  if(!found_free && slot->occupied)
+  {
+    http_pool_discard(slot);
+  }
+  MemoryZeroStruct(slot);
+  slot->conn.fd = -1;
+
+  // 3. Dial TCP (+ TLS handshake if HTTPS)
+  slot->conn.fd = http_tcp_connect(host, port, timeout_ms, scratch_arena);
+  slot->conn.is_https = is_https;
+  if(slot->conn.fd < 0)
+  {
+    *err_out = push_str8f(err_arena, "failed to connect to %.*s:%.*s",
+                          str8_varg(host), str8_varg(port));
+    return 0;
+  }
+
+  if(is_https)
+  {
+#if defined(HTTP_NO_TLS)
+    http_conn_close(&slot->conn);
+    *err_out = str8_lit("HTTPS requested but binary was built with HTTP_NO_TLS");
+    return 0;
+#else
+    if(!http_posix_state.tls_ready)
+    {
+      http_conn_close(&slot->conn);
+      *err_out = str8_lit("TLS subsystem failed to initialize");
+      return 0;
+    }
+    mbedtls_ssl_init(&slot->conn.ssl);
+    slot->conn.ssl_initialized = 1;
+    int rc = mbedtls_ssl_setup(&slot->conn.ssl, &http_posix_state.ssl_conf);
+    if(rc == 0)
+    {
+      String8 host_cstr = push_str8_copy(scratch_arena, host);
+      rc = mbedtls_ssl_set_hostname(&slot->conn.ssl, (const char *)host_cstr.str);
+    }
+    if(rc == 0)
+    {
+      mbedtls_ssl_set_bio(&slot->conn.ssl, &slot->conn.fd, http_mbedtls_send_cb, http_mbedtls_recv_cb, 0);
+      while((rc = mbedtls_ssl_handshake(&slot->conn.ssl)) != 0)
+      {
+        if(rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
+        {
+          break;
+        }
+      }
+    }
+    if(rc != 0)
+    {
+      char errbuf[256] = {0};
+      mbedtls_strerror(rc, errbuf, sizeof(errbuf));
+      http_conn_close(&slot->conn);
+      *err_out = push_str8f(err_arena, "TLS handshake failed: %s (rc=-0x%04x)", errbuf, (unsigned int)(-rc));
+      return 0;
+    }
+#endif
+  }
+
+  slot->occupied = 1;
+  slot->is_https = is_https;
+  slot->last_used_tick = ++http_posix_state.pool_tick;
+  if(host.size < sizeof(slot->host) && port.size < sizeof(slot->port))
+  {
+    MemoryCopy(slot->host, host.str, host.size);
+    slot->host[host.size] = 0;
+    slot->host_len = host.size;
+    MemoryCopy(slot->port, port.str, port.size);
+    slot->port[port.size] = 0;
+    slot->port_len = port.size;
+  }
+  return slot;
 }
 
 ////////////////////////////////
@@ -491,6 +657,7 @@ internal void
 http_shutdown(void)
 {
   if(!http_posix_state.initialized) { return; }
+  http_pool_close_all();
 #if !defined(HTTP_NO_TLS)
   mbedtls_x509_crt_free(&http_posix_state.cacert);
   mbedtls_ssl_config_free(&http_posix_state.ssl_conf);
@@ -520,63 +687,7 @@ http_request_once(Arena *arena, HTTP_RequestParams *params)
     return resp;
   }
 
-  HTTP_Conn conn = {0};
-  conn.fd = http_tcp_connect(url.host, url.port, params->timeout_ms, scratch.arena);
-  conn.is_https = url.is_https;
-  if(conn.fd < 0)
-  {
-    resp.error = push_str8f(arena, "failed to connect to %.*s:%.*s",
-                            str8_varg(url.host), str8_varg(url.port));
-    scratch_end(scratch);
-    return resp;
-  }
-
-  if(url.is_https)
-  {
-#if defined(HTTP_NO_TLS)
-    http_conn_close(&conn);
-    resp.error = str8_lit("HTTPS requested but binary was built with HTTP_NO_TLS");
-    scratch_end(scratch);
-    return resp;
-#else
-    if(!http_posix_state.tls_ready)
-    {
-      http_conn_close(&conn);
-      resp.error = str8_lit("TLS subsystem failed to initialize");
-      scratch_end(scratch);
-      return resp;
-    }
-    mbedtls_ssl_init(&conn.ssl);
-    int rc = mbedtls_ssl_setup(&conn.ssl, &http_posix_state.ssl_conf);
-    if(rc == 0)
-    {
-      String8 host_cstr = push_str8_copy(scratch.arena, url.host);
-      rc = mbedtls_ssl_set_hostname(&conn.ssl, (const char *)host_cstr.str);
-    }
-    if(rc == 0)
-    {
-      mbedtls_ssl_set_bio(&conn.ssl, &conn.fd, http_mbedtls_send_cb, http_mbedtls_recv_cb, 0);
-      while((rc = mbedtls_ssl_handshake(&conn.ssl)) != 0)
-      {
-        if(rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE)
-        {
-          break;
-        }
-      }
-    }
-    if(rc != 0)
-    {
-      char errbuf[256] = {0};
-      mbedtls_strerror(rc, errbuf, sizeof(errbuf));
-      http_conn_close(&conn);
-      resp.error = push_str8f(arena, "TLS handshake failed: %s (rc=-0x%04x)", errbuf, (unsigned int)(-rc));
-      scratch_end(scratch);
-      return resp;
-    }
-#endif
-  }
-
-  // Format HTTP/1.1 request
+  // Format HTTP/1.1 request once (reused if a stale pooled socket triggers a 1x retry)
   String8List req_parts = {0};
   const char *method_str = http_method_cstr(params->method);
   str8_list_pushf(scratch.arena, &req_parts, "%s %.*s HTTP/1.1\r\n", method_str, str8_varg(url.path));
@@ -592,7 +703,7 @@ http_request_once(Arena *arena, HTTP_RequestParams *params)
     str8_list_pushf(scratch.arena, &req_parts, "Host: %.*s:%.*s\r\n",
                     str8_varg(url.host), str8_varg(url.port));
   }
-  str8_list_push(scratch.arena, &req_parts, str8_lit("Connection: close\r\n"));
+  str8_list_push(scratch.arena, &req_parts, str8_lit("Connection: keep-alive\r\n"));
 
   if(params->user_agent.size > 0)
   {
@@ -612,102 +723,151 @@ http_request_once(Arena *arena, HTTP_RequestParams *params)
                     str8_varg(h->name), str8_varg(h->value));
   }
   str8_list_push(scratch.arena, &req_parts, str8_lit("\r\n"));
-
   String8 req_head = str8_list_join(scratch.arena, &req_parts, 0);
-  if(!http_conn_write_all(&conn, req_head.str, req_head.size) ||
-     (params->body.size > 0 && !http_conn_write_all(&conn, params->body.str, params->body.size)))
-  {
-    http_conn_close(&conn);
-    resp.error = str8_lit("failed to write HTTP request");
-    scratch_end(scratch);
-    return resp;
-  }
 
-  // Read status line + headers (skipping any 1xx interim responses)
-  HTTP_Reader reader = { .conn = &conn };
-  for(;;)
+  for(U32 attempt = 0; attempt < 2; attempt += 1)
   {
-    String8 status_line = str8_zero();
-    if(!http_reader_read_line(scratch.arena, &reader, &status_line))
+    MemoryZeroStruct(&resp);
+    B32 reused = 0;
+    String8 dial_err = str8_zero();
+    HTTP_PooledConn *slot = http_pool_acquire(arena, scratch.arena,
+                                              url.is_https, url.host, url.port,
+                                              params->timeout_ms, &reused, &dial_err);
+    if(slot == 0)
     {
-      http_conn_close(&conn);
-      resp.error = str8_lit("connection closed before HTTP status line");
-      scratch_end(scratch);
-      return resp;
+      resp.error = dial_err;
+      break;
     }
 
-    // Parse "HTTP/1.x NNN ..."
-    U64 sp1 = str8_find_needle(status_line, 0, str8_lit(" "), 0);
-    if(sp1 >= status_line.size)
+    if(!http_conn_write_all(&slot->conn, req_head.str, req_head.size) ||
+       (params->body.size > 0 && !http_conn_write_all(&slot->conn, params->body.str, params->body.size)))
     {
-      http_conn_close(&conn);
-      resp.error = push_str8f(arena, "malformed HTTP status line: %.*s", str8_varg(status_line));
-      scratch_end(scratch);
-      return resp;
+      http_pool_discard(slot);
+      if(reused && attempt == 0)
+      {
+        continue;
+      }
+      resp.error = str8_lit("failed to write HTTP request");
+      break;
     }
-    String8 after_ver = str8_skip_chop_whitespace(str8_skip(status_line, sp1 + 1));
-    U64 sp2 = str8_find_needle(after_ver, 0, str8_lit(" "), 0);
-    String8 code_str = str8_prefix(after_ver, sp2);
-    resp.code = (HTTP_StatusCode)u64_from_str8(code_str, 10);
 
-    MemoryZeroStruct(&resp.headers);
+    // Read status line + headers (skipping any 1xx interim responses)
+    HTTP_Reader reader = { .conn = &slot->conn };
+    B32 retry_stale = 0;
+    B32 got_first_status = 0;
     for(;;)
     {
-      String8 hline = str8_zero();
-      if(!http_reader_read_line(scratch.arena, &reader, &hline))
+      String8 status_line = str8_zero();
+      if(!http_reader_read_line(scratch.arena, &reader, &status_line))
       {
-        http_conn_close(&conn);
-        resp.error = str8_lit("connection closed while reading HTTP headers");
-        scratch_end(scratch);
-        return resp;
-      }
-      if(hline.size == 0) { break; }
-      U64 colon = str8_find_needle(hline, 0, str8_lit(":"), 0);
-      if(colon < hline.size)
-      {
-        String8 name  = str8_skip_chop_whitespace(str8_prefix(hline, colon));
-        String8 value = str8_skip_chop_whitespace(str8_skip(hline, colon + 1));
-        if(name.size > 0)
+        http_pool_discard(slot);
+        if(!got_first_status && reused && attempt == 0)
         {
-          http_header_list_push(arena, &resp.headers, name, value);
+          retry_stale = 1;
         }
+        else
+        {
+          resp.error = str8_lit("connection closed before HTTP status line");
+        }
+        break;
+      }
+      got_first_status = 1;
+
+      // Parse "HTTP/1.x NNN ..."
+      U64 sp1 = str8_find_needle(status_line, 0, str8_lit(" "), 0);
+      if(sp1 >= status_line.size)
+      {
+        http_pool_discard(slot);
+        resp.error = push_str8f(arena, "malformed HTTP status line: %.*s", str8_varg(status_line));
+        break;
+      }
+      String8 after_ver = str8_skip_chop_whitespace(str8_skip(status_line, sp1 + 1));
+      U64 sp2 = str8_find_needle(after_ver, 0, str8_lit(" "), 0);
+      String8 code_str = str8_prefix(after_ver, sp2);
+      resp.code = (HTTP_StatusCode)u64_from_str8(code_str, 10);
+
+      MemoryZeroStruct(&resp.headers);
+      B32 hdr_ok = 1;
+      for(;;)
+      {
+        String8 hline = str8_zero();
+        if(!http_reader_read_line(scratch.arena, &reader, &hline))
+        {
+          http_pool_discard(slot);
+          resp.error = str8_lit("connection closed while reading HTTP headers");
+          hdr_ok = 0;
+          break;
+        }
+        if(hline.size == 0) { break; }
+        U64 colon = str8_find_needle(hline, 0, str8_lit(":"), 0);
+        if(colon < hline.size)
+        {
+          String8 name  = str8_skip_chop_whitespace(str8_prefix(hline, colon));
+          String8 value = str8_skip_chop_whitespace(str8_skip(hline, colon + 1));
+          if(name.size > 0)
+          {
+            http_header_list_push(arena, &resp.headers, name, value);
+          }
+        }
+      }
+      if(!hdr_ok) { break; }
+
+      if(resp.code >= 100 && resp.code <= 199 && resp.code != 101)
+      {
+        continue;
+      }
+      break;
+    }
+
+    if(retry_stale)
+    {
+      continue;
+    }
+    if(resp.error.size > 0)
+    {
+      break;
+    }
+
+    // Read body (unless HEAD, 204, or 304)
+    B32 framing_delimited = 1;
+    if(params->method != HTTP_Method_Head && resp.code != HTTP_StatusCode_NoContent && resp.code != HTTP_StatusCode_NotModified)
+    {
+      String8 te = http_header_find(&resp.headers, str8_lit("Transfer-Encoding"));
+      String8 cl = http_header_find(&resp.headers, str8_lit("Content-Length"));
+      if(str8_find_needle(te, 0, str8_lit("chunked"), StringMatchFlag_CaseInsensitive) < te.size)
+      {
+        if(!http_reader_read_chunked(arena, &reader, &resp.body))
+        {
+          resp.error = str8_lit("failed to read chunked HTTP response body");
+        }
+      }
+      else if(cl.size > 0)
+      {
+        U64 content_len = u64_from_str8(cl, 10);
+        if(content_len > 0 && !http_reader_read_exact(arena, &reader, content_len, &resp.body))
+        {
+          resp.error = str8_lit("truncated HTTP response body");
+        }
+      }
+      else
+      {
+        framing_delimited = 0;
+        resp.body = http_reader_read_until_eof(arena, &reader);
       }
     }
 
-    if(resp.code >= 100 && resp.code <= 199 && resp.code != 101)
+    // Keep connection pooled only if framing is cleanly delimited and peer did not request close
+    String8 conn_hdr = http_header_find(&resp.headers, str8_lit("Connection"));
+    B32 peer_close = (str8_find_needle(conn_hdr, 0, str8_lit("close"), StringMatchFlag_CaseInsensitive) < conn_hdr.size);
+    B32 reader_clean = (!reader.eof && !reader.err && reader.pos == reader.len);
+    B32 can_keep = (resp.error.size == 0 && framing_delimited && !peer_close && reader_clean && slot->host_len > 0);
+    if(!can_keep)
     {
-      continue;
+      http_pool_discard(slot);
     }
     break;
   }
 
-  // Read body (unless HEAD, 204, or 304)
-  if(params->method != HTTP_Method_Head && resp.code != HTTP_StatusCode_NoContent && resp.code != HTTP_StatusCode_NotModified)
-  {
-    String8 te = http_header_find(&resp.headers, str8_lit("Transfer-Encoding"));
-    String8 cl = http_header_find(&resp.headers, str8_lit("Content-Length"));
-    if(str8_find_needle(te, 0, str8_lit("chunked"), StringMatchFlag_CaseInsensitive) < te.size)
-    {
-      if(!http_reader_read_chunked(arena, &reader, &resp.body))
-      {
-        resp.error = str8_lit("failed to read chunked HTTP response body");
-      }
-    }
-    else if(cl.size > 0)
-    {
-      U64 content_len = u64_from_str8(cl, 10);
-      if(content_len > 0 && !http_reader_read_exact(arena, &reader, content_len, &resp.body))
-      {
-        resp.error = str8_lit("truncated HTTP response body");
-      }
-    }
-    else
-    {
-      resp.body = http_reader_read_until_eof(arena, &reader);
-    }
-  }
-
-  http_conn_close(&conn);
   scratch_end(scratch);
   return resp;
 }

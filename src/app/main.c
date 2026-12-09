@@ -57,16 +57,16 @@ entry_point(CmdLine *cmdline)
 
   Arena *app_arena = arena_alloc();
   DB_Context db_ctx = {0};
-  db_ctx.s3 = aws_s3_config_from_env(app_arena);
+  db_config_from_env(app_arena, &db_ctx);
 
-  const char *db_key_env = getenv("DB_KEY");
-  db_ctx.db_key = (db_key_env != 0 && db_key_env[0] != 0)
-    ? push_str8_copy(app_arena, str8_cstring(db_key_env))
-    : str8_lit("db.sqlite");
-
-  fprintf(stderr, "[app] cold start (version=%s, sqlite=%s, bucket=%.*s, key=%.*s)\n",
+  fprintf(stderr,
+          "[app] cold start (version=%s, sqlite=%s, bucket=%.*s, key=%.*s, wal_prefix=%.*s, "
+          "compact_segs=%llu, compact_bytes=%llu, compact_age=%llus)\n",
           BUILD_VERSION_STRING_LITERAL, sqlite3_libversion(),
-          str8_varg(db_ctx.s3.bucket), str8_varg(db_ctx.db_key));
+          str8_varg(db_ctx.s3.bucket), str8_varg(db_ctx.db_key), str8_varg(db_ctx.wal_prefix),
+          (unsigned long long)db_ctx.compact_max_wal_segments,
+          (unsigned long long)db_ctx.compact_max_wal_bytes,
+          (unsigned long long)db_ctx.compact_max_age_seconds);
 
   // Load initial database from S3 during Lambda Init phase
   Temp init_scratch = scratch_begin(0, 0);

@@ -15,7 +15,7 @@ export class GeomagneticStormStack extends cdk.Stack {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.S3_MANAGED,
       enforceSSL: true,
-      versioned: true,
+      versioned: false,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
     });
@@ -33,6 +33,10 @@ export class GeomagneticStormStack extends cdk.Stack {
       environment: {
         BUCKET_NAME: this.bucket.bucketName,
         DB_KEY: 'db.sqlite',
+        WAL_PREFIX: 'wal',
+        COMPACT_MAX_WAL_SEGMENTS: '32',
+        COMPACT_MAX_WAL_BYTES: '4194304',
+        COMPACT_MAX_AGE_SECONDS: '86400',
       },
     });
 
