@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Geomagnetic Storm DB — Local Console</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <h1>Geomagnetic Storm DB</h1>
+        <span id="badge-mode" class="badge">...</span>
+        <span id="meta-target" class="mono muted">connecting...</span>
+      </div>
+      <div class="db-pill mono">
+        <span>Gen: <strong id="meta-gen">-</strong></span>
+        <span>WAL: <strong id="meta-wal">-</strong></span>
+      </div>
+    </div>
+
+    <div class="topbar-row nav-row">
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn" data-tab="crud" role="tab">Storms CRUD</button>
+        <button class="tab-btn" data-tab="load" role="tab">Load Test &amp; Charts</button>
+        <button class="tab-btn" data-tab="metrics" role="tab">Session Metrics &amp; Log</button>
+      </nav>
+
+      <form id="proxy-retry-form" class="retry-inline" title="Bun proxy 429 retry settings for CRUD requests">
+        <span class="retry-title">Proxy 429 Policy:</span>
+        <label class="check-label">
+          <input type="checkbox" id="proxy-retry-enabled" checked />
+          Retry
+        </label>
+        <label>
+          Max
+          <input type="number" id="proxy-max-retries" min="0" max="50" value="12" class="num-xs" />
+        </label>
+        <label>
+          Base(ms)
+          <input type="number" id="proxy-base-delay" min="5" max="10000" value="50" class="num-sm" />
+        </label>
+        <label>
+          Cap(ms)
+          <input type="number" id="proxy-max-delay" min="10" max="30000" value="2500" class="num-sm" />
+        </label>
+        <label>
+          Jitter
+          <select id="proxy-jitter">
+            <option value="full" selected>full</option>
+            <option value="equal">equal</option>
+            <option value="none">none</option>
+          </select>
+        </label>
+        <button type="submit" class="btn btn-sm">Apply</button>
+        <span id="proxy-retry-saved" class="muted small"></span>
+      </form>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- =================================================================== -->
+    <!-- TAB 1: STORMS CRUD                                                  -->
+    <!-- =================================================================== -->
+    <section id="tab-crud" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2 id="form-title">Add Geomagnetic Storm</h2>
+          <div class="actions">
+            <button type="button" id="btn-refresh-storms" class="btn">Refresh</button>
+            <button type="button" id="btn-seed-storms" class="btn">Seed Samples</button>
+          </div>
+        </div>
+
+        <form id="storm-form" class="crud-form">
+          <input type="hidden" id="storm-id" value="" />
+          <label>
+            Code *
+            <input type="text" id="storm-code" placeholder="e.g. G5-2026" required />
+          </label>
+          <label>
+            Kp (0–9)
+            <input type="number" id="storm-kp" min="-10" max="10" step="1" placeholder="9" />
+          </label>
+          <label>
+            Flux
+            <input type="number" id="storm-flux" step="any" placeholder="0.0015" />
+          </label>
+          <label class="grow">
+            Note
+            <input type="text" id="storm-note" placeholder="Observed aurora / radio blackout notes" />
+          </label>
+          <label class="check-label align-bottom">
+            <input type="checkbox" id="storm-active" checked />
+            Active
+          </label>
+          <div class="form-btns align-bottom">
+            <button type="submit" id="btn-save-storm" class="btn btn-primary">Create</button>
+            <button type="button" id="btn-cancel-edit" class="btn hidden">Cancel</button>
+          </div>
+        </form>
+
+        <div id="crud-status" class="status-strip mono muted">Ready.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Storms Table (<span id="storms-count">0</span>)</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Code</th>
+                <th>Kp</th>
+                <th>Flux</th>
+                <th>Note</th>
+                <th>Active</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="storms-tbody">
+              <tr><td colspan="7" class="muted center">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: LOAD TEST & CHARTS                                           -->
+    <!-- =================================================================== -->
+    <section id="tab-load" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Load Exerciser</h2>
+          <div class="actions">
+            <button type="button" id="btn-bench-start" class="btn btn-primary">Start Load Test</button>
+            <button type="button" id="btn-bench-stop" class="btn btn-danger" disabled>Stop</button>
+            <button type="button" id="btn-bench-export" class="btn" disabled>Export JSON</button>
+          </div>
+        </div>
+
+        <form id="bench-form" class="bench-grid">
+          <label>
+            Concurrency
+            <input type="number" id="bench-concurrency" min="1" max="64" value="6" />
+          </label>
+          <label>
+            Mode
+            <select id="bench-mode">
+              <option value="requests" selected>Fixed Requests</option>
+              <option value="duration">Duration (sec)</option>
+            </select>
+          </label>
+          <label id="wrap-bench-requests">
+            Total Requests
+            <input type="number" id="bench-requests" min="1" max="50000" value="60" />
+          </label>
+          <label id="wrap-bench-duration" class="hidden">
+            Duration (s)
+            <input type="number" id="bench-duration" min="1" max="600" value="15" />
+          </label>
+          <label>
+            Workload
+            <select id="bench-workload">
+              <option value="mixed" selected>Mixed (Read/Write)</option>
+              <option value="read">Read Only</option>
+              <option value="write">Write Only</option>
+              <option value="crud">Full CRUD Lifecycle</option>
+            </select>
+          </label>
+          <label id="wrap-bench-write-pct">
+            Write %
+            <input type="number" id="bench-write-pct" min="0" max="100" value="25" />
+          </label>
+          <label class="check-label align-bottom">
+            <input type="checkbox" id="bench-retry-enabled" checked />
+            429 Retries On
+          </label>
+          <label>
+            Max Retries
+            <input type="number" id="bench-max-retries" min="0" max="50" value="12" />
+          </label>
+          <label>
+            Base Delay (ms)
+            <input type="number" id="bench-base-delay" min="5" max="10000" value="50" />
+          </label>
+          <label>
+            Max Delay (ms)
+            <input type="number" id="bench-max-delay" min="10" max="30000" value="2500" />
+          </label>
+          <label>
+            Jitter
+            <select id="bench-jitter">
+              <option value="full" selected>full</option>
+              <option value="equal">equal</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+          <label class="check-label align-bottom">
+            <input type="checkbox" id="bench-cleanup" checked />
+            Clean up BENCH-* rows
+          </label>
+        </form>
+
+        <div class="progress-wrap">
+          <div class="progress-bar-bg">
+            <div id="bench-progress-fill" class="progress-bar-fill" style="width: 0%"></div>
+          </div>
+          <div id="bench-progress-text" class="mono small muted">No load test run yet.</div>
+        </div>
+      </div>
+
+      <div id="bench-results-area" class="hidden">
+        <div id="bench-viewing-banner" class="banner hidden"></div>
+
+        <!-- KPI Strip -->
+        <div class="kpi-grid" id="bench-kpis"></div>
+
+        <!-- Status Breakdown Stacked Bar -->
+        <div class="card">
+          <div class="card-header">
+            <h3>HTTP Status Breakdown (Raw Attempts)</h3>
+            <span id="bench-status-summary" class="mono small muted"></span>
+          </div>
+          <div id="bench-status-chart"></div>
+        </div>
+
+        <!-- Timeline + Histogram -->
+        <div class="charts-two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>Timeline (Per Second: HTTP 200 vs 429 &amp; p95 Latency)</h3>
+            </div>
+            <div id="bench-timeline-chart" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Latency Distribution</h3>
+              <select id="bench-hist-series" class="select-sm">
+                <option value="e2e" selected>E2E Operation (ms)</option>
+                <option value="http200">HTTP 200 Attempt (ms)</option>
+                <option value="attempt">All Attempts (ms)</option>
+              </select>
+            </div>
+            <div id="bench-hist-chart" class="chart-box"></div>
+          </div>
+        </div>
+
+        <!-- Retry Distribution + Percentiles -->
+        <div class="charts-two-col">
+          <div class="card">
+            <div class="card-header">
+              <h3>429 Retry Count Distribution</h3>
+              <span id="bench-retry-summary" class="mono small muted"></span>
+            </div>
+            <div id="bench-retry-chart" class="chart-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Latency Percentiles (ms)</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="compact-table mono">
+                <thead>
+                  <tr>
+                    <th>Series</th>
+                    <th class="right">N</th>
+                    <th class="right">Min</th>
+                    <th class="right">Avg</th>
+                    <th class="right">p50</th>
+                    <th class="right">p90</th>
+                    <th class="right">p95</th>
+                    <th class="right">p99</th>
+                    <th class="right">Max</th>
+                  </tr>
+                </thead>
+                <tbody id="bench-latency-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Operation Breakdown -->
+        <div class="card">
+          <div class="card-header">
+            <h3>Breakdown by Operation</h3>
+            <span id="bench-db-summary" class="mono small muted"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="compact-table mono">
+              <thead>
+                <tr>
+                  <th>Operation</th>
+                  <th class="right">Ops</th>
+                  <th class="right">Succeeded</th>
+                  <th class="right">Failed</th>
+                  <th class="right">Raw Attempts</th>
+                  <th class="right">429s</th>
+                  <th class="right">Avg E2E (ms)</th>
+                  <th class="right">p95 E2E (ms)</th>
+                </tr>
+              </thead>
+              <tbody id="bench-ops-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Run History -->
+      <div class="card">
+        <div class="card-header">
+          <h3>Run History (Click a run to compare)</h3>
+        </div>
+        <div class="table-wrap">
+          <table class="compact-table mono">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Status</th>
+                <th>Config</th>
+                <th class="right">Attempts</th>
+                <th class="right">Non-200 %</th>
+                <th class="right">429s</th>
+                <th class="right">Op Success %</th>
+                <th class="right">p50 / p95 (ms)</th>
+                <th class="right">Ops/s</th>
+              </tr>
+            </thead>
+            <tbody id="bench-history-tbody">
+              <tr><td colspan="9" class="muted center">No completed runs yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: SESSION METRICS & LOG                                        -->
+    <!-- =================================================================== -->
+    <section id="tab-metrics" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-header">
+          <h2>Session Metrics (Manual CRUD Calls)</h2>
+          <div class="actions">
+            <button type="button" id="btn-metrics-refresh" class="btn">Refresh</button>
+            <button type="button" id="btn-metrics-reset" class="btn btn-danger">Reset Session</button>
+          </div>
+        </div>
+        <div class="kpi-grid" id="session-kpis"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>HTTP Status Breakdown</h3>
+          <span id="session-status-summary" class="mono small muted"></span>
+        </div>
+        <div id="session-status-chart"></div>
+      </div>
+
+      <div class="charts-two-col">
+        <div class="card">
+          <div class="card-header">
+            <h3>E2E Latency Distribution</h3>
+          </div>
+          <div id="session-hist-chart" class="chart-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Retry Count Distribution</h3>
+          </div>
+          <div id="session-retry-chart" class="chart-box"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Recent Proxy Calls</h3>
+          <span id="session-log-count" class="mono small muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="compact-table mono">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Op</th>
+                <th>HTTP Status Trail</th>
+                <th class="right">E2E (ms)</th>
+                <th class="right">Backoff (ms)</th>
+                <th>DB State</th>
+                <th>Result</th>
+              </tr>
+            </thead>
+            <tbody id="session-log-tbody">
+              <tr><td colspan="7" class="muted center">No calls recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "aws-geomagnetic-storm-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/server.ts",
+    "start:local": "bun run src/server.ts --local",
+    "bench": "bun run src/bench.ts",
+    "bench:local": "bun run src/bench.ts --local"
+  }
+}
